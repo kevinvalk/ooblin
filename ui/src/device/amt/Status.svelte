@@ -1,20 +1,17 @@
 <script lang="ts">
   import type { Status } from "../../bindings/core";
+  import type { Connection } from "../../connection";
+  import { powerRow } from "../Power.svelte";
   import Network from "../Network.svelte";
 
-  let { data }: { data?: Status } = $props();
+  let { data, connection }: { connection: Connection; data?: Status } = $props();
 </script>
 
 <section>
   <h2>Device</h2>
   <dl class="card">
     <div><dt>Name</dt><dd>{data?.info.name}</dd></div>
-    <div>
-      <dt>Power</dt>
-      <dd class="flex items-center gap-2">
-        {#if data}<span class="dot" data-power={data.power}></span>{data.power}{/if}
-      </dd>
-    </div>
+    {@render powerRow(connection.power?.state)}
     <div><dt>System ID</dt><dd class="font-mono">{data?.system_id}</dd></div>
   </dl>
 </section>

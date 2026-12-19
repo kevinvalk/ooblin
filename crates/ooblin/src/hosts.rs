@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
 use keyring::Entry;
+#[cfg(test)]
+use keyring_core::Entry;
 use ooblin_core::{Flavor, Info, Target};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -78,18 +81,19 @@ impl Hosts {
         Some(Device { host: host.to_owned(), name, version, user, is_remembered, flavor })
     }
 
-    /// After a successful login we trust the certificate it used. A password we kept before stays kept, even when this
-    /// login did not ask for it.
+    /// A one-off login from the command line can use another account. The saved user stays with its password.
     pub fn connected(&mut self, target: &Target, info: &Info, is_remembered: bool) -> io::Result<()> {
         let saved_before = self.hosts.get(&target.host);
-        let is_remembered = is_remembered || saved_before.is_some_and(|saved| saved.is_remembered);
+        let kept = saved_before.filter(|saved| saved.is_remembered && !is_remembered);
+        let user = kept.map_or(&target.user, |saved| &saved.user).clone();
+        let is_remembered = is_remembered || kept.is_some();
 
         // An IPMI login has no certificate, so we keep the one pinned before for when we speak to it over TLS again.
         let pin = Some(info.fingerprint.clone()).filter(|pin| !pin.is_empty());
         let pin = pin.or_else(|| Some(saved_before?.pin.clone())).unwrap_or_default();
 
         let (name, version) = (info.name.clone(), info.version.clone());
-        let saved = Saved { pin, name, version, user: target.user.clone(), is_remembered, flavor: info.flavor };
+        let saved = Saved { pin, name, version, user, is_remembered, flavor: info.flavor };
         self.hosts.insert(target.host.clone(), saved);
         self.save()
     }

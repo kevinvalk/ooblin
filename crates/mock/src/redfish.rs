@@ -31,8 +31,7 @@ const SETTINGS: [&str; 4] = [
 ];
 
 /// Answers as the X10 does: the root without a login, the rest with Basic (a 401 without a challenge), a 404 as a web
-/// page. Of writes we take the two our power changes make to a server, of which only its identify light changes here,
-/// and those of the settings (`SETTINGS`), which do change.
+/// page. We keep changes to the settings, power and identify light for the next read.
 pub(crate) async fn serve(bmc: &Arc<Bmc>, request: Request<Incoming>) -> Response<Full<Bytes>> {
     let (method, path) = (request.method().clone(), request.uri().path().to_owned());
     let login = request.headers().get(AUTHORIZATION).map(|header| header == BASIC);
@@ -61,7 +60,7 @@ pub(crate) async fn serve(bmc: &Arc<Bmc>, request: Request<Incoming>) -> Respons
     };
 
     match (method, resource) {
-        (Method::GET, _) if resource.split('/').any(|segment| segment == "..") => not_found(),
+        (_, _) if resource.split('/').any(|segment| segment == "..") => not_found(),
         (Method::GET, _) => match &bmc.redfish.device {
             Some(device) => forward(device, &path, &file).await,
             None => read().map_or_else(not_found, |json| answer(StatusCode::OK, json.to_string())),
@@ -93,7 +92,26 @@ pub(crate) async fn serve(bmc: &Arc<Bmc>, request: Request<Incoming>) -> Respons
             bmc.redfish.changed.lock().unwrap().insert(setting.to_owned(), current);
             answer(StatusCode::NO_CONTENT, "")
         }
-        (Method::POST, reset) if is_reset_allowed(&bmc.fixture, reset, &body) => answer(StatusCode::NO_CONTENT, ""),
+        (Method::POST, reset) => {
+            let asked = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+            let reset_type = &asked["ResetType"];
+            if reset == "redfish/v1/Managers/1/Actions/Manager.Reset" && reset_type == "GracefulRestart" {
+                bmc.log_out();
+            } else if let Some(system) = reset.strip_suffix("/Actions/ComputerSystem.Reset")
+                && is_reset_allowed(&bmc.fixture, system, reset_type)
+            {
+                match reset_type.as_str() {
+                    Some("GracefulShutdown" | "ForceOff") => {
+                        bmc.change_redfish(system, |server| server["PowerState"] = json!("Off"))
+                    }
+                    Some("On") => bmc.change_redfish(system, |server| server["PowerState"] = json!("On")),
+                    _ => {}
+                }
+            } else {
+                return answer(StatusCode::METHOD_NOT_ALLOWED, "");
+            }
+            answer(StatusCode::NO_CONTENT, "")
+        }
         (Method::PATCH, system) if system.starts_with("redfish/v1/Systems/") => {
             let (Some(mut current), Ok(Value::Object(change))) = (read(), serde_json::from_slice::<Value>(&body))
             else {
@@ -109,24 +127,21 @@ pub(crate) async fn serve(bmc: &Arc<Bmc>, request: Request<Incoming>) -> Respons
     }
 }
 
-/// Is `reset` the Reset of a server, and does the server allow the `ResetType` asked for? It says which it allows in
-/// itself, or in a resource of their own.
-fn is_reset_allowed(fixture: &Path, reset: &str, body: &[u8]) -> bool {
+/// A server says what its Reset allows in the action itself or in a resource of its own.
+fn is_reset_allowed(fixture: &Path, system: &str, reset_type: &Value) -> bool {
     let read = |resource: &str| -> Option<Value> {
-        serde_json::from_slice(&std::fs::read(fixture.join(resource.trim_matches('/')).join("index.json")).ok()?).ok()
+        let file = fixture.join(resource.trim_matches('/')).join("index.json");
+        serde_json::from_slice(&std::fs::read(file).ok()?).ok()
     };
-    let allowed = || -> Option<Vec<Value>> {
-        let system = read(reset.strip_suffix("/Actions/ComputerSystem.Reset")?)?;
-        let action = system.pointer("/Actions/#ComputerSystem.Reset")?;
-        let allowed = match action.get("@Redfish.ActionInfo").and_then(Value::as_str) {
-            Some(info) => read(info)?.pointer("/Parameters/0/AllowableValues")?.clone(),
-            None => action.get("ResetType@Redfish.AllowableValues")?.clone(),
-        };
-        allowed.as_array().cloned()
+    let Some(system) = read(system) else { return false };
+    let action = &system["Actions"]["#ComputerSystem.Reset"];
+    let info = action["@Redfish.ActionInfo"].as_str().and_then(read);
+    let allowed = match &info {
+        Some(info) => &info["Parameters"][0]["AllowableValues"],
+        None => &action["ResetType@Redfish.AllowableValues"],
     };
-    let asked = serde_json::from_slice::<Value>(body).unwrap_or_default();
 
-    allowed().is_some_and(|allowed| allowed.contains(&asked["ResetType"]))
+    allowed.as_array().is_some_and(|allowed| allowed.contains(reset_type))
 }
 
 /// When recording, the device answers and we keep what it said, scrubbed, where the replay will look for it. We answer

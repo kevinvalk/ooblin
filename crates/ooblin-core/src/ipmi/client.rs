@@ -159,6 +159,11 @@ impl Client {
         .await
     }
 
+    /// The BMC may restart before it answers Cold Reset (IPMI 2.0, 20.2), so we only ask once.
+    pub async fn restart_bmc(&self) -> Result<()> {
+        with_session(&self.target, async |session| session.request_once(APPLICATION, 0x02, &[]).await.map(drop)).await
+    }
+
     /// We read the BMC's own FRU (0), as that is what IPMI says of the hardware.
     pub async fn fru(&self) -> Result<Fru> {
         with_session(&self.target, async |session| fru::read(session, 0).await).await
@@ -213,19 +218,43 @@ impl Client {
             Change::PowerRestore(restore) => set_power_restore(session, *restore).await,
             Change::SolBitRate(rate) => set_sol_bit_rate(session, *rate).await,
             Change::Fru(fru) => {
-                // NOTE: A Supermicro refuses every FRU write (0xCC) until its OEM command 0x30 0x06 unlocks the FRU
-                // (00), and its own SMCIPMITool locks it again (01) after every write, as we do. A board that does not
-                // know the command most likely never locks, so we write whatever it answers. Another vendor's 0x30 may
-                // do something else entirely, hence only on a Supermicro.
-                let is_supermicro = SUPERMICRO.contains(&device(session).await?.manufacturer_iana);
-                if is_supermicro {
-                    let _ = session.request(SUPERMICRO_OEM, 0x06, &[0x00]).await;
+                let changes = fru::prepare(session, 0, fru).await?;
+                if changes.is_empty() {
+                    return Ok(());
                 }
 
-                // TODO: Closing the app mid-write leaves the FRU unlocked, and we have no way to read whether it is.
-                let written = fru::write(session, 0, fru).await;
-                if is_supermicro && let Err(error) = session.request(SUPERMICRO_OEM, 0x06, &[0x01]).await {
-                    log::warn!("Locking the FRU again failed: {error}");
+                // Supermicro's SMCIPMITool unlocks the FRU (00) and locks it again (01) after every write.
+                // Another vendor's 0x30 may do something else entirely.
+                if !SUPERMICRO.contains(&device(session).await?.manufacturer_iana) {
+                    return fru::write(session, 0, changes).await;
+                }
+                let written = match session.request(SUPERMICRO_OEM, 0x06, &[0x00]).await {
+                    // A board that does not know the command may take a standard write.
+                    Err(Error::Refused(0xC1)) => return fru::write(session, 0, changes).await,
+                    Ok(_) => fru::write(session, 0, changes).await,
+                    Err(error) => Err(error),
+                };
+
+                // Even a lost unlock reply can leave it open. A timeout ends the session, so lock in a fresh one.
+                let lock = async |session: &Session| session.request(SUPERMICRO_OEM, 0x06, &[0x01]).await.map(drop);
+                let locked = match lock(session).await {
+                    Err(Error::Timeout) => {
+                        with_session(&self.target, async |session| {
+                            if !SUPERMICRO.contains(&device(session).await?.manufacturer_iana) {
+                                return Err(Error::Unsupported);
+                            }
+                            lock(session).await
+                        })
+                        .await
+                    }
+                    answer => answer,
+                };
+                if let Err(error) = locked {
+                    let warning = format!("Could not lock the FRU again ({error}).");
+                    return Err(Error::Invalid(match written {
+                        Ok(()) => format!("FRU saved. {warning}"),
+                        Err(write) => format!("{warning} The write failed ({write})."),
+                    }));
                 }
 
                 written

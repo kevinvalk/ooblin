@@ -18,6 +18,20 @@ fn gets(paths: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn stops_reading_an_oversized_resource() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let managers = fixture.path().join("redfish/v1/Managers");
+    std::fs::create_dir_all(&managers)?;
+    let body = serde_json::json!({"Name": "x".repeat(8 << 20), "Members": []});
+    std::fs::write(managers.join("index.json"), body.to_string())?;
+
+    let bmc = Bmc::start("127.0.0.1:0", fixture.path()).await;
+    let client = Client::new(&bmc.target(PASSWORD), None)?;
+    assert!(matches!(client.info().await, Err(Error::Protocol(reason)) if reason.contains("more than")));
+    Ok(())
+}
+
+#[tokio::test]
 async fn finds_what_the_service_lists_and_tries_a_wrong_password_once() -> Result<()> {
     let bmc = bmc("openbmc").await;
     let client = Client::new(&bmc.target(PASSWORD), None)?;

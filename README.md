@@ -45,6 +45,14 @@ Some things you want to know:
 - We pin the certificate of a device the first time you connect. From then on a device that shows another certificate is refused until you trust the new one.
 - Ooblin logs what it does and what goes wrong (a megabyte, and the one before it) in the log folder of your OS. Save log under Help in the status bar saves it for a bug report. It has the addresses and names of your devices, but NEVER a password.
 
+## Turning a server off or restarting its BMC
+
+Open **Power** on the device. **Shut down** asks the operating system to stop. If the device still reports that it is on after a minute, Ooblin tells you. **Force power off** cuts power immediately and can lose unsaved work. Ooblin never escalates to it automatically.
+
+On Intel AMT the choices depend on what the device offers in its current state. The MS-02 recording offers a forced power off only. [Intel explains how the Local Manageability Service enables graceful shutdown](https://software.intel.com/sites/manageability/AMT_Implementation_and_Reference_Guide/WordDocuments/intelamtpowerstatetransitions.htm).
+
+If a Supermicro KVM is stuck, choose **Power → Restart BMC…**. This restarts the management controller and leaves the server running if it was on. Management access, KVM, serial and virtual media can drop for several minutes. Wait for the BMC to come back before reconnecting or trying again. If its web interface is down, connect with **Kind → IPMI BMC** to request the restart over IPMI.
+
 ## What it supports
 
 - Intel AMT, as checked against an MS-02 (AMT 19): power and booting once elsewhere, hardware, KVM, serial console, disk images, user consent, the logs, the alarm clock, the network, certificates and the power policy.

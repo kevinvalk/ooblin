@@ -1,7 +1,7 @@
 <script module lang="ts">
   import type { Component } from "svelte";
   import type { Changed, CommandError, Drive, Mounted } from "../bindings/ooblin";
-  import type { BmcChange, Change, Flavor, IpmiChange, Power, PowerAction, Settings as SettingsData } from "../bindings/core";
+  import type { BmcChange, Change, Flavor, IpmiChange, Settings as SettingsData } from "../bindings/core";
 
   const CELLS = 128; // The stretches we show a disk image in, as the device reads it
 
@@ -10,7 +10,7 @@
 </script>
 
 <script lang="ts">
-  import { ChevronDown, Disc3, LoaderCircle, RefreshCw, X } from "@lucide/svelte";
+  import { Disc3, LoaderCircle, RefreshCw, X } from "@lucide/svelte";
   import { Channel, invoke } from "@tauri-apps/api/core";
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
@@ -25,6 +25,7 @@
   import IpmiStatus from "./ipmi/Status.svelte";
   import Kvm from "./Kvm.svelte";
   import Panel from "./ipmi/Panel.svelte";
+  import Power from "./Power.svelte";
   import Sensors from "./ipmi/Sensors.svelte";
   import Sol from "./Sol.svelte";
   import RedfishHardware from "./redfish/Hardware.svelte";
@@ -56,32 +57,28 @@
   /** What we say while another device is on screen names us. */
   const say = (text: string, isFailed?: boolean) => tell(hidden ? `${title}: ${text}` : text, isFailed);
 
-  /** The tabs of a flavor, with its pages in its own folder or that of the standard it speaks. A tab is named after the
-   * command that reads it, and the settings come last where a flavor has them, which is how we tell them. Every page
-   * can be read again, sensors change so often that we read them every `everyMs` while they are shown, and a change of
-   * the settings reads what it changes (`isChangedBySettings`, the hardware holds the FRU) afresh. The KVM and serial
-   * console are screens of their own. */
+  /** A tab is named after the command that reads it. Settings also name the command that changes them. */
   const TABS: Record<
     Flavor,
-    Record<string, { label: string; page: Component<any>; isChangedBySettings?: true; everyMs?: number }>
+    Record<string, { label: string; page: Component<any>; change?: string; isChangedBySettings?: true; everyMs?: number }>
   > = {
     Amt: {
       status: { label: "Status", page: AmtStatus },
       hardware: { label: "Hardware", page: AmtHardware, isChangedBySettings: true },
       event_log: { label: "Event log", page: EventLog },
       audit_log: { label: "Audit log", page: AuditLog },
-      settings: { label: "Settings", page: AmtSettings },
+      settings: { label: "Settings", page: AmtSettings, change: "change" },
     },
     Supermicro: {
       bmc_status: { label: "Status", page: RedfishStatus },
       hardware: { label: "Hardware", page: RedfishHardware, isChangedBySettings: true },
       event_log: { label: "Event log", page: EventLog },
       sensors: { label: "Sensors", page: Sensors, everyMs: 1000 },
-      bmc_settings: { label: "Settings", page: BmcSettings },
+      bmc_settings: { label: "Settings", page: BmcSettings, change: "bmc_change" },
     },
     Redfish: {
       bmc_status: { label: "Status", page: RedfishStatus },
-      hardware: { label: "Hardware", page: RedfishHardware, isChangedBySettings: true },
+      hardware: { label: "Hardware", page: RedfishHardware },
       event_log: { label: "Event log", page: EventLog },
       // Redfish has a resource per sensor, so a read takes a BMC a while.
       sensors: { label: "Sensors", page: Sensors, everyMs: 5000 },
@@ -91,11 +88,12 @@
       fru: { label: "Hardware", page: IpmiHardware, isChangedBySettings: true },
       event_log: { label: "Event log", page: EventLog },
       sensors: { label: "Sensors", page: Sensors, everyMs: 1000 },
-      ipmi_settings: { label: "Settings", page: IpmiSettings },
+      ipmi_settings: { label: "Settings", page: IpmiSettings, change: "ipmi_change" },
     },
   };
   let tabs = $derived(TABS[connection.info.flavor]);
   let names = $derived(Object.keys(tabs));
+  let settings = $derived(names.find((name) => tabs[name].change !== undefined));
   let tab = $state(untrack(() => names[0]));
 
   /** By tab: what it read or why it could not, and when. */
@@ -130,14 +128,13 @@
   async function save(done: string, change: Change | BmcChange | IpmiChange) {
     isSaving = true;
     try {
-      const commands: Partial<Record<Flavor, string>> = { Amt: "change", Supermicro: "bmc_change", Ipmi: "ipmi_change" };
-      const { error, settings } = await invoke<Changed<unknown>>(commands[connection.info.flavor]!, {
+      const { error, settings: after } = await invoke<Changed<unknown>>(tabs[settings!].change!, {
         host: connection.host,
         change,
       });
-      if ("Ok" in settings) saved(settings.Ok);
+      if ("Ok" in after) saved(after.Ok);
 
-      const unread = "Err" in settings ? ` The settings couldn't be read again: ${reason(settings.Err)}` : "";
+      const unread = "Err" in after ? ` The settings couldn't be read again: ${reason(after.Err)}` : "";
       say((error !== null ? reason(error) : done) + unread, error !== null || unread !== "");
 
       return error === null;
@@ -152,8 +149,13 @@
   /** What the settings saved, which they then show. The hardware, its FRU among it, reads afresh, and what is turned
    * off goes (Rust ejects the image of AMT itself). */
   function saved(data: unknown) {
-    pages.set(names.at(-1)!, { data, read: new Date() });
-    names.filter((name) => tabs[name].isChangedBySettings).forEach((name) => pages.delete(name));
+    pages.set(settings!, { data, read: new Date() });
+    // A save can finish while we are already looking at the hardware it changed.
+    for (const name of names) {
+      if (!tabs[name].isChangedBySettings) continue;
+      if (tab === name) void read(name);
+      else pages.delete(name);
+    }
     landed(data);
 
     const { is_kvm, is_sol, is_ider } = connection.info.remote_access;
@@ -196,7 +198,7 @@
     if (pages.get(name) !== before || !page) return;
 
     pages.set(name, page);
-    if (name === names.at(-1) && page.data) landed(page.data);
+    if (name === settings && page.data) landed(page.data);
   }
 
   // A tab with `everyMs` is read again while it is shown, that long after the read before landed, so that a slow device
@@ -284,65 +286,6 @@
   function decline() {
     invoke("consent_cancel", { host: connection.host }).catch(() => {});
     answer(false);
-  }
-
-  /** Its power, which we read every 15 seconds, shown or not, so that changes from elsewhere (the OS shutting down,
-   * another console) show up in the sidebar too. We also read it at once when the device is shown and when the power
-   * menu opens, which offers what the device can do right now. We do one read at a time, as a device that does not
-   * answer takes a while to say so. It may not answer for a while (AMT can be busy while it resets), so only after two
-   * minutes is it `lost` and until then its power is unknown. */
-  let isReadingPower = false;
-  async function readPower() {
-    if (isReadingPower) return;
-
-    isReadingPower = true;
-    try {
-      connection.power = await invoke<Power>("power", { host: connection.host });
-      connection.silentSince = undefined;
-
-      const changing = connection.changing;
-      if (changing !== undefined && (connection.power.state !== changing.from || Date.now() > changing.until)) {
-        connection.changing = undefined;
-      }
-    } catch (error) {
-      if ((error as CommandError).kind !== "Unreachable") {
-        if (!hidden) say(reason(error), true);
-      } else if (Date.now() - (connection.silentSince ??= Date.now()) > 120_000) {
-        lost(error as CommandError);
-      } else {
-        connection.power = undefined;
-      }
-    } finally {
-      isReadingPower = false;
-    }
-  }
-  $effect(() => {
-    if (!hidden) untrack(readPower);
-  });
-  $effect(() => {
-    const every = setInterval(readPower, 15_000);
-    return () => clearInterval(every);
-  });
-
-  let asks = $derived(isAmt ? ", while AMT can ask it" : "");
-  let isActing = $state(false);
-
-  /** Powering on needs no second thought, everything else does. */
-  async function choose(action: PowerAction, label: string) {
-    if (!action.startsWith("On") && (await ask(`${label} ${title}?`, [label])) === "") return;
-
-    isActing = true;
-    try {
-      await invoke("set_power", { host: connection.host, action });
-      if (connection.power) connection.changing = { from: connection.power.state, until: Date.now() + 60_000 };
-      say(`${label} sent.`);
-      // The BIOS's screen goes there.
-      if (action.endsWith("Serial")) show("sol");
-    } catch (error) {
-      say(reason(error), true);
-    } finally {
-      isActing = false;
-    }
   }
 
   /** The disk image in its drive (see `Mounted`), how much of it the device read and how fast (bytes a second), and
@@ -465,22 +408,6 @@
   {/if}
 {/snippet}
 
-{#snippet action(name: PowerAction, label: string, help: string)}
-  <button
-    type="button"
-    class="block h-8 w-full rounded-md px-3 text-left hover:bg-accent hover:text-white disabled:text-muted"
-    popovertarget="{id}-power"
-    popovertargetaction="hide"
-    disabled={!connection.power?.actions.includes(name) ||
-      (name.endsWith("Image") && image === undefined) ||
-      (name.endsWith("Serial") && off("sol") !== undefined)}
-    title={help}
-    onclick={() => choose(name, label)}
-  >
-    {label}
-  </button>
-{/snippet}
-
 <!-- What the footer says of it while it is on screen: what its screen and serial console wait for, how large its screen
      is, and its disk image as the device reads it: how fast, from red to green at the top speed, and which stretches,
      like the map of a defragmenter. Those fade for as long as reading all of it at the top speed would take, so that a
@@ -569,47 +496,19 @@
       </button>
     {/if}
     {#if !isAmt}<Panel host={connection.host} {hidden} {say} />{/if}
-    <button type="button" class="btn btn-secondary" popovertarget="{id}-power" disabled={isActing}>
-      Power {#if isActing}<LoaderCircle class="size-4 animate-spin" />{:else}<ChevronDown class="size-4" />{/if}
-    </button>
-    <!-- Grouped: power on, asking the OS, acting at once, and booting elsewhere this once. -->
-    <div
-      id="{id}-power"
-      ontoggle={(event) => event.newState === "open" && readPower()}
-      popover
-      class="fixed inset-auto top-15 right-8 m-0 min-w-52 rounded-lg border border-line bg-canvas p-1 text-ink shadow-xl [&>hr]:my-1 [&>hr]:border-line"
-    >
-      {@render action("On", "Power on", "Turns the device on.")}
-      <hr />
-      {@render action("SoftReset", "Restart", `Asks the OS to restart${asks}.`)}
-      {@render action("SoftOff", "Shut down", `Asks the OS to shut down${asks}.`)}
-      {@render action("Sleep", "Sleep", `Asks the OS to sleep${asks}.`)}
-      {@render action("Hibernate", "Hibernate", `Asks the OS to hibernate${asks}.`)}
-      <hr />
-      {@render action("Reset", "Reset", "Restarts at once, like the reset button. Unsaved work is lost.")}
-      {@render action("Cycle", "Power cycle", "Cuts the power, then turns it back on.")}
-      {@render action("Off", "Power off", "Cuts the power at once, like holding the power button.")}
-      {@render action("Nmi", "Send NMI", "Sends a non-maskable interrupt, on which most OSes write a crash dump.")}
-      <hr />
-      {@render action("OnToBios", "Power on to BIOS", "Powers on into the BIOS setup, this once.")}
-      {@render action("ResetToBios", "Reset to BIOS", "Resets at once into the BIOS setup, this once.")}
-      {@render action("OnToPxe", "Power on to PXE", "Powers on and boots from the network, this once.")}
-      {@render action("ResetToPxe", "Reset to PXE", "Resets at once and boots from the network, this once.")}
-      {@render action("OnToImage", "Power on to disk image", "Powers on and boots from the image, this once.")}
-      {@render action("ResetToImage", "Reset to disk image", "Resets at once and boots from the image, this once.")}
-      {@render action("OnToSerial", "Power on to serial console", "Powers on with the BIOS's screen on the serial console, this once.")}
-      {@render action("ResetToSerial", "Reset to serial console", "Resets at once with the BIOS's screen on the serial console, this once.")}
-    </div>
+    <Power bind:connection {hidden} mounted={image !== undefined} {title} {ask} {say} {lost} serial={() => show("sol")} />
   </header>
 
   <div class="mx-8 flex items-center gap-6 border-b border-line" role="tablist" tabindex="-1" onkeydown={arrows}>
-    {#each Object.entries(tabs).slice(0, -1) as [name, { label }] (name)}{@render tabButton(name, label)}{/each}
+    {#each names as name (name)}
+      {#if name !== settings}{@render tabButton(name, tabs[name].label)}{/if}
+    {/each}
     {@render tabButton("kvm", "KVM", off("kvm"))}
     {@render closeButton("kvm", "Close the screen")}
     {@render tabButton("sol", "Serial", off("sol"))}
     {@render closeButton("sol", "Close the serial console")}
     <!-- The settings come last, as they are looked at least. -->
-    {#each Object.entries(tabs).slice(-1) as [name, { label }] (name)}{@render tabButton(name, label)}{/each}
+    {#if settings}{@render tabButton(settings, tabs[settings].label)}{/if}
     {#if isPage}
       <span class="ml-auto text-muted">{page?.read ? `Read at ${page.read.toLocaleTimeString()}` : ""}</span>
       <button
@@ -666,7 +565,7 @@
             <Page data={page?.data as never} {connection} {title} {say} {ask} {save} busy={!page?.data || isSaving} />
           {/key}
           <!-- What the settings do not have is in the web pages of the device itself. -->
-          {#if tab === names.at(-1)}
+          {#if tab === (settings ?? names[0])}
             <p class="text-center text-muted">
               {isAmt ? "Users, and what isn't here, are" : "Everything else is"} in
               <button

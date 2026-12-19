@@ -46,24 +46,32 @@
   ]);
 
   /** Looks for devices on `networks` until they answered or we stop, and says how many did. */
-  async function discover() {
+  async function discover(isAsked: boolean) {
+    const looking = networks;
     isDiscovering = true;
     let answered = 0;
     const channel = new Channel<Found>((device) => ((found[device.host] = device), answered++));
 
     try {
-      await invoke("discover", { networks, found: channel });
+      await invoke("discover", { networks: looking, found: channel });
+      if (isAsked) {
+        say(
+          answered > 0
+            ? `${answered} device${answered === 1 ? "" : "s"} answered on ${looking}.`
+            : `No device answered on ${looking}.`,
+        );
+      }
     } catch (error) {
       say(reason(error), true);
     } finally {
       isDiscovering = false;
     }
-
-    return answered;
   }
 
-  // We look for devices on every start, on our own network and those of our devices, as a /24 takes seconds.
-  invoke<string>("networks").then((nearby) => ((networks = nearby), discover()));
+  invoke<string>("networks").then((nearby) => {
+    networks = nearby;
+    if (nearby !== "") return discover(false);
+  });
 </script>
 
 <nav class={["flex min-w-0 flex-col gap-3 overflow-hidden border-r border-line bg-pane p-3", collapsed && "invisible"]}>
@@ -86,7 +94,7 @@
           <button
             type="button"
             class="flex min-w-0 flex-1 items-center gap-2.5 px-2.5 py-1.5 text-left"
-            title={answer?.is_provisioned === false ? "Not provisioned" : undefined}
+            title={answer?.is_provisioned === false ? "Not provisioned" : name ? `${name} (${device.host})` : device.host}
             onclick={() => onselect(device)}
           >
             {#if connecting.has(device.host)}
@@ -109,7 +117,7 @@
             {#if flavor || version}
               <span
                 class={[
-                  "ml-auto flex-none rounded-full px-1.5 text-[10px]/4 font-medium tabular-nums group-aria-current:bg-white/20",
+                  "ml-auto max-w-2/5 flex-none truncate rounded-full px-1.5 text-[10px]/4 font-medium tabular-nums group-aria-current:bg-white/20",
                   flavor ? `${flavor.color} text-white` : "bg-hover",
                 ]}
                 title={[flavor?.title, version && `firmware ${version}`].filter(Boolean).join(", ")}
@@ -141,16 +149,9 @@
   <!-- Where to look for devices, our own network to start with. -->
   <form
     class="field flex h-8 items-center pr-0 pl-2.5 font-mono text-xs"
-    onsubmit={async (event) => {
+    onsubmit={(event) => {
       event.preventDefault();
-      if (isDiscovering) return invoke("stop_discovery");
-
-      const answered = await discover();
-      say(
-        answered > 0
-          ? `${answered} device${answered === 1 ? "" : "s"} answered on ${networks}.`
-          : `No device answered on ${networks}.`,
-      );
+      return isDiscovering ? invoke("stop_discovery") : discover(true);
     }}
   >
     <input

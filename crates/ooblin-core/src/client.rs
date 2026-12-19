@@ -128,6 +128,14 @@ impl Client {
         either!(self, client => client.set_power(action).await, Amt | Supermicro | Ipmi | Redfish)
     }
 
+    pub async fn restart_bmc(&self) -> Result<()> {
+        match self {
+            Self::Supermicro(client) => client.redfish().restart_bmc().await,
+            Self::Ipmi(client) => client.restart_bmc().await,
+            Self::Amt(_) | Self::Redfish(_) => Err(Error::Unsupported),
+        }
+    }
+
     pub async fn hardware(&mut self) -> Result<Hardware> {
         // NOTE: What IPMI says of the hardware is its FRU, see `ipmi::Client::fru`.
         either!(self, client => client.hardware().await, Amt | Supermicro | Redfish, not Ipmi)

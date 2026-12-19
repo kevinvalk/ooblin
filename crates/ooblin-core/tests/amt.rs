@@ -68,6 +68,23 @@ async fn logs_in_with_digest_once_per_nonce() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_ms_02_can_power_off_even_without_boot_capabilities() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let wsman = fixture.path().join("wsman");
+    std::fs::create_dir(&wsman)?;
+    let power = "CIM_ServiceAvailableToElement.Pull.xml";
+    std::fs::copy(mock::fixture("ms-02").join("wsman").join(power), wsman.join(power))?;
+
+    let amt = start(fixture.path()).await;
+    let power = client(&amt, PASSWORD, None)?.power().await?;
+    assert_eq!(power.state, PowerState::On);
+    assert!(power.actions.contains(&PowerAction::Off));
+    assert!(!power.actions.contains(&PowerAction::SoftOff));
+    assert!(!power.actions.contains(&PowerAction::ResetToBios));
+    Ok(())
+}
+
+#[tokio::test]
 async fn reads_and_changes_the_power() -> Result<()> {
     let amt = samples().await;
     let mut client = client(&amt, PASSWORD, None)?;

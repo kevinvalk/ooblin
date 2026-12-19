@@ -1,8 +1,10 @@
 <script lang="ts">
   import type { BmcStatus } from "../../bindings/core";
+  import type { Connection } from "../../connection";
+  import { powerRow } from "../Power.svelte";
   import Network from "../Network.svelte";
 
-  let { data }: { data?: BmcStatus } = $props();
+  let { data, connection }: { connection: Connection; data?: BmcStatus } = $props();
 
   /** A day as `2026-05-29`, in the words of the reader. */
   const day = (date?: string) => (date ? new Date(`${date}T12:00`).toLocaleDateString() : "");
@@ -11,12 +13,7 @@
 <section>
   <h2>Server</h2>
   <dl class="card">
-    <div>
-      <dt>Power</dt>
-      <dd class="flex items-center gap-2">
-        {#if data}<span class="dot" data-power={data.power}></span>{data.power}{/if}
-      </dd>
-    </div>
+    {@render powerRow(connection.power?.state)}
     <div><dt>BIOS version</dt><dd>{data?.bios}</dd></div>
     <!-- The days its BIOS was released and its firmware was built show only where the pages of a vendor say them. -->
     {#if !data || data.bios_released}

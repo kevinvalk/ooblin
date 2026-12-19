@@ -226,11 +226,12 @@ async fn closing_cuts_a_paste_short() -> Result<()> {
 }
 
 #[tokio::test]
-async fn ends_with_its_web_session() -> Result<()> {
+async fn the_screen_can_reopen_after_a_bmc_restart_ends_its_web_session() -> Result<()> {
     let bmc = start(&mock::fixture("x10")).await;
-    let kvm = client(&bmc, PASSWORD).kvm().await?;
+    let mut client = client(&bmc, PASSWORD);
+    let kvm = client.kvm().await?;
     kvm.frame().await?;
-    bmc.log_out();
+    client.redfish().restart_bmc().await?;
 
     let ended = async {
         loop {
@@ -245,6 +246,10 @@ async fn ends_with_its_web_session() -> Result<()> {
     // The socket is gone but the goodbye is not.
     kvm.close().await;
     assert_closed(&bmc);
+
+    let kvm = client.kvm().await?;
+    kvm.frame().await?;
+    kvm.close().await;
 
     Ok(())
 }

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use reqwest::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
 
 use super::redfish::Connection;
-use super::{ok, transport};
+use super::{ok, text, transport};
 use crate::{Error, GOODBYE, Result};
 
 /// A logged-in web session of a Supermicro BMC, by its cookie. The KVM's token lives and dies with it, and its CGI is
@@ -97,13 +97,14 @@ impl Web {
     async fn post(&self, path: &str, token: &str, body: String) -> Result<String> {
         let request = self.http.post(format!("{}{path}", self.url)).header(COOKIE, self.cookie());
         let request = request.header("CSRF_TOKEN", token).header(CONTENT_TYPE, "application/x-www-form-urlencoded");
-        ok(request.body(body).send().await.map_err(transport)?)?.text().await.map_err(transport)
+        let response = request.body(body).send().await.map_err(transport)?;
+        text(ok(response)?).await
     }
 
     /// One of the BMC's pages, by the name its menu gives it.
     async fn page(&self, name: &str) -> Result<String> {
         let page = self.get(&format!("/cgi/url_redirect.cgi?url_name={name}")).send().await;
-        ok(page.map_err(transport)?)?.text().await.map_err(transport)
+        text(ok(page.map_err(transport)?)?).await
     }
 
     /// Ends the web session, and with it the token, within `GOODBYE`.

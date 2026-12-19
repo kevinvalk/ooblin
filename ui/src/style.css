@@ -179,6 +179,18 @@
         @apply grid size-8 place-items-center rounded-md text-muted hover:bg-hover hover:text-ink;
     }
 
+    .menu {
+        @apply fixed inset-auto m-0 min-w-52 rounded-lg border border-line bg-canvas p-1 text-ink shadow-xl;
+
+        & > div:not(:empty) {
+            @apply mt-1 border-t border-line pt-1;
+        }
+
+        & button {
+            @apply block h-8 w-full rounded-md px-3 text-left enabled:hover:bg-accent enabled:hover:text-white disabled:text-muted;
+        }
+    }
+
     /* An input, or a group of one with its button (the focus taking them both in), which then has no look of its
        own. */
     .field {

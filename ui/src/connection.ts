@@ -16,11 +16,11 @@ export interface Connection {
   host: string;
   info: Info;
   power?: Power;
-  silentSince?: number; // Since when it has not answered, see `readPower` in Device
+  silentSince?: number; // Since when it has not answered, see Power
 
   /** We set this from a power change until the state moves or a minute has passed, as a reset never shows as another
    * state. */
-  changing?: { from: PowerState; until: number };
+  changing?: { from: PowerState; until: number; isShutdown: boolean };
 
   footer?: Snippet; // What it says in the footer while it is on screen
 }

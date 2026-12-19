@@ -14,7 +14,7 @@
   let {
     device,
     connecting,
-    error,
+    error = $bindable(),
     onsubmit,
     ontrust,
   }: {
@@ -47,7 +47,17 @@
   <h1 class="mb-2 text-2xl font-semibold">Connect to a device</h1>
   <!-- svelte-ignore a11y_autofocus -->
   <label class="grid gap-1.5 font-medium">
-    Host <input bind:value={login.host} class="field font-mono font-normal" autocapitalize="off" spellcheck="false" placeholder="192.168.1.50" required autofocus={!device} />
+    Host
+    <input
+      bind:value={login.host}
+      oninput={() => (error = undefined)}
+      class="field font-mono font-normal"
+      autocapitalize="off"
+      spellcheck="false"
+      placeholder="192.168.1.50"
+      required
+      autofocus={!device}
+    />
   </label>
   <label class="grid gap-1.5 font-medium" title="How we speak to it. Automatic tries Intel AMT, then a Supermicro's Redfish, then IPMI, then another BMC's Redfish, sending the password only to what answers as one.">
     Kind
@@ -79,6 +89,7 @@
   </button>
 
   {#if error?.kind === "PinMismatch"}
+    {@const fingerprint = error.actual}
     <div class="grid gap-3">
       <p>
         <strong class="text-danger">The certificate has changed.</strong> That's expected after the device was
@@ -89,12 +100,12 @@
         <dt class="text-muted">Pinned</dt>
         <dd>{error.expected}</dd>
         <dt class="text-muted">Presented</dt>
-        <dd>{error.actual}</dd>
+        <dd>{fingerprint}</dd>
       </dl>
       <button
         type="button"
         class="btn btn-danger justify-self-start"
-        onclick={() => ontrust(login, error.actual)}
+        onclick={() => ontrust({ ...login }, fingerprint)}
       >
         Trust the new certificate
       </button>

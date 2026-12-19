@@ -39,6 +39,7 @@ Through Redfish, the own web pages and HTML5 KVM of the BMC, and IPMI 2.0, as ch
 
 - status, with the dates of the firmware and the BIOS and the LAN ports of the server
 - power, with booting once to BIOS, PXE or a disk image
+- [restart the BMC](https://www.supermicro.com/en/support/faqs/faq.php?faq=23675) through Redfish `Manager.Reset` with `GracefulRestart` (tested against the mock)
 - the identify light (UID) and the POST code
 - hardware and the event log
 - sensors (temperatures, fans, voltages, power supplies) every second, read over IPMI as that is five times as fast as the Redfish of the X10
@@ -56,6 +57,7 @@ Whoever made it (Dell, HPE, Lenovo, ASRock Rack, Gigabyte, OpenBMC, a Supermicro
 
 - the maker, firmware and network port of the BMC
 - power, with booting once to BIOS or PXE, and the identify light
+- restart the BMC with IPMI Cold Reset (tested against the mock). A BMC can restart before replying, so we send it once.
 - sensors from its SDR (every second) and the event log in words
 - its FRU as hardware
 - the serial console (SOL)

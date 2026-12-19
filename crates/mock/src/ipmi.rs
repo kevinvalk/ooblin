@@ -600,7 +600,7 @@ impl Bmc {
 
         let is_ours = matches!(
             (function, command),
-            (0x06, 0x3C | 0x48 | 0x49)
+            (0x06, 0x02 | 0x3C | 0x48 | 0x49)
                 | (0x00, 0x02 | 0x04 | 0x06 | 0x08)
                 | (0x0C, 0x01 | 0x21)
                 | (0x0A, 0x12)
@@ -632,7 +632,7 @@ impl Bmc {
         // The answer of Get Chassis Status, which the commands of the chassis change.
         let status = replay.answers.get_mut(&[0x00, 0x01][..]).map(|(_, status)| status);
         match (function, command, data) {
-            (0x06, 0x3C, _) => (0, vec![], None),
+            (0x06, 0x02, []) | (0x06, 0x3C, _) => (0, vec![], None),
             // Activate Payload: SOL already active in this session is code 0x80.
             (0x06, 0x48, _) if is_sol_active => (0x80, vec![], None),
             (0x06, 0x48, _) => {

@@ -21,26 +21,12 @@ impl PowerAction {
             Self::SoftReset => 14,
         }
     }
-
-    fn from_state(state: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|action| action.state().to_string() == state)
-    }
-
-    const ALL: [Self; 9] = [
-        Self::On,
-        Self::SoftOff,
-        Self::Off,
-        Self::SoftReset,
-        Self::Reset,
-        Self::Cycle,
-        Self::Sleep,
-        Self::Hibernate,
-        Self::Nmi,
-    ];
 }
 
 impl Client {
     pub async fn power(&mut self) -> Result<Power> {
+        use PowerAction::*;
+
         let associations = self.enumerate("CIM_ServiceAvailableToElement").await?;
         let association = associations.iter().find(|association| association.get("PowerState").is_some());
         let association = association.ok_or_else(|| Error::Protocol("no PowerState on the device".into()))?;
@@ -52,32 +38,29 @@ impl Client {
             Some("6" | "8" | "13") => PowerState::Off,
             _ => PowerState::Unknown,
         };
-        let mut actions: Vec<_> =
-            association.all("AvailableRequestedPowerStates").filter_map(PowerAction::from_state).collect();
+        let changes = [On, SoftOff, Off, SoftReset, Reset, Cycle, Sleep, Hibernate, Nmi];
+        let mut actions: Vec<_> = association
+            .all("AvailableRequestedPowerStates")
+            .filter_map(|state| state.parse::<u8>().ok())
+            .filter_map(|state| changes.into_iter().find(|action| action.state() == state))
+            .collect();
 
-        // Like Intel's console, we offer booting into the BIOS, PXE or IDER, or on SOL, when the device says it can.
-        let capabilities = self.get("AMT_BootCapabilities").await?;
-        let can = |capability| capabilities.get(capability) == Some("true");
+        // A device without boot overrides can still turn off.
+        let capabilities = match self.get("AMT_BootCapabilities").await {
+            Err(Error::Unsupported | Error::Fault(_)) => return Ok(Power { state, actions }),
+            reply => reply?,
+        };
         for (via, bios, pxe, image, serial) in [
-            (
-                PowerAction::On,
-                PowerAction::OnToBios,
-                PowerAction::OnToPxe,
-                PowerAction::OnToImage,
-                PowerAction::OnToSerial,
-            ),
-            (
-                PowerAction::Reset,
-                PowerAction::ResetToBios,
-                PowerAction::ResetToPxe,
-                PowerAction::ResetToImage,
-                PowerAction::ResetToSerial,
-            ),
+            (On, OnToBios, OnToPxe, OnToImage, OnToSerial),
+            (Reset, ResetToBios, ResetToPxe, ResetToImage, ResetToSerial),
         ] {
             if actions.contains(&via) {
                 let targets = [("BIOSSetup", bios), ("ForcePXEBoot", pxe), ("IDER", image), ("SOL", serial)];
-                actions
-                    .extend(targets.into_iter().filter(|&(capability, _)| can(capability)).map(|(_, action)| action));
+                actions.extend(
+                    targets
+                        .into_iter()
+                        .filter_map(|(name, action)| (capabilities.get(name) == Some("true")).then_some(action)),
+                );
             }
         }
 

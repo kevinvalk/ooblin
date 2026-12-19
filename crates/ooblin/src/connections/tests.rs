@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use futures_util::poll;
 use mock::{Amt, Bmc, PASSWORD};
 use ooblin_core::amt::{Change, Settings};
 use ooblin_core::{Client, Flavor, Target};
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::oneshot;
 
-use super::{Changed, Connections, Serving, Task};
+use super::{Changed, Connected, Connections, Serving, Task};
 use crate::CommandError;
 use crate::hosts::Hosts;
 
@@ -19,13 +20,21 @@ fn target(amt: &Amt, host: &str) -> Target {
     Target { host: host.into(), ..amt.target(PASSWORD) }
 }
 
-// The saved devices go to a temporary directory and passwords never to the credential store, as no test remembers one.
+// Each test gets its own service in keyring's in-memory store.
 fn connections(directory: &tempfile::TempDir) -> Connections {
-    Connections::new(directory.path().join("hosts.json"), "ooblin.test".into())
+    static STORE: std::sync::Once = std::sync::Once::new();
+    STORE.call_once(|| keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap()));
+    Connections::new(directory.path().join("hosts.json"), directory.path().display().to_string())
 }
 
 fn saved(connections: &Connections) -> Vec<String> {
     connections.hosts().unwrap().devices().into_iter().map(|device| device.host).collect()
+}
+
+impl Connections {
+    async fn connect(&self, target: Target, flavor: Option<Flavor>, remember: bool) -> Result<Connected, CommandError> {
+        self.login(&target.host.clone(), flavor, |_| Ok((target, remember))).await
+    }
 }
 
 // NOTE: `join!` starts its futures in order, so each overlap in these tests is set up before anything comes back from
@@ -82,6 +91,60 @@ async fn an_overtaken_login_leaves_the_newer_one_standing() {
     assert_eq!(connections.get("127.0.0.1").unwrap().id, 2);
 }
 
+#[tokio::test]
+async fn an_overtaken_login_cannot_replace_the_saved_password() {
+    let (amt, directory) = (mock().await, tempfile::tempdir().unwrap());
+    let connections = connections(&directory);
+    let host = "127.0.0.1";
+    let mut first = std::pin::pin!(connections.connect(target(&amt, host), None, true));
+    assert!(poll!(&mut first).is_pending());
+    connections.connect(target(&amt, host), None, true).await.unwrap();
+
+    // Both logins use the mock's one password. Give the winner a distinct one before letting the first finish.
+    let hosts = connections.hosts().unwrap();
+    hosts.remember(&Target::new(host, mock::USER, "newer")).unwrap();
+    assert!(first.await.is_err());
+    assert_eq!(connections.hosts().unwrap().target(host).unwrap().password, "newer");
+}
+
+#[tokio::test]
+async fn forgetting_a_connection_leaves_the_next_logins_password_alone() {
+    let (amt, directory) = (mock().await, tempfile::tempdir().unwrap());
+    let connections = connections(&directory);
+    let host = "127.0.0.1";
+    connections.connect(target(&amt, host), None, true).await.unwrap();
+    let old = connections.get(host).unwrap();
+    let busy = old.kvm.0.lock().await;
+    let mut forgetting = std::pin::pin!(connections.forget(host));
+    assert!(poll!(&mut forgetting).is_pending());
+    assert!(connections.hosts().unwrap().device(host).is_none());
+    assert!(matches!(
+        keyring_core::Entry::new(&connections.service, host).unwrap().get_password(),
+        Err(keyring::Error::NoEntry)
+    ));
+
+    connections.connect(target(&amt, host), None, true).await.unwrap();
+    drop(busy);
+    forgetting.await.unwrap();
+    assert_eq!(connections.hosts().unwrap().target(host).unwrap().password, PASSWORD);
+}
+
+#[tokio::test]
+async fn a_one_off_login_keeps_the_saved_account_together() {
+    let (amt, directory) = (mock().await, tempfile::tempdir().unwrap());
+    let connections = connections(&directory);
+    let host = "127.0.0.1";
+    let saved = Target::new(host, "other", "previous");
+    let connected = connections.connect(target(&amt, host), None, false).await.unwrap();
+    let mut hosts = connections.hosts().unwrap();
+    hosts.remember(&saved).unwrap();
+    hosts.connected(&saved, &connected.info, true).unwrap();
+
+    connections.connect(target(&amt, host), None, false).await.unwrap();
+    let kept = connections.hosts().unwrap().target(host).unwrap();
+    assert_eq!((kept.user, kept.password), (saved.user, saved.password));
+}
+
 /// Saved devices we cannot read stay as they are, and so do those we cannot write. Neither is an empty list to save
 /// over!
 #[tokio::test]
@@ -135,6 +198,7 @@ async fn quitting_closes_every_connection() {
     assert!(connection.kvm.get(screen).await.is_err());
     assert!(connections.get("127.0.0.1").is_err() && connections.get("localhost").is_err());
     assert_eq!(saved(&connections), ["127.0.0.1"]);
+    assert!(connections.connect(target(&amt, "localhost"), None, true).await.is_err());
 }
 
 #[tokio::test]
@@ -271,6 +335,66 @@ async fn bmc(connections: &Connections) -> (Arc<Bmc>, String) {
     let host = target.host.clone();
     connections.connect(target, None, false).await.unwrap();
     (bmc, host)
+}
+
+#[tokio::test]
+async fn quitting_during_a_fru_write_waits_for_the_lock_even_after_disconnect() {
+    use ooblin_core::supermicro::BmcChange;
+
+    let directory = tempfile::tempdir().unwrap();
+    let connections = connections(&directory);
+    let (bmc, host) = bmc(&connections).await;
+    let mut fru = ooblin_core::ipmi::Client::new(&bmc.target(PASSWORD)).fru().await.unwrap();
+    fru.product.as_mut().unwrap().asset_tag = "rack-3".into();
+
+    // A busy EEPROM keeps the FRU unlocked until the next write attempt.
+    bmc.fault("IPMI 0a 12", mock::ipmi::Fault::Refused(0x81));
+    let make = async |client: &mut Client, change| client.supermicro()?.change(change).await;
+    let (release, wait) = oneshot::channel();
+    let read = async |_: &mut Client| {
+        wait.await.unwrap();
+        Ok(())
+    };
+    let mut saving = std::pin::pin!(connections.change(&host, BmcChange::Fru(fru), make, read));
+    let writing = async {
+        while !bmc.asked().iter().any(|request| request.starts_with("IPMI 0a 12")) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        () = writing => {}
+        _ = &mut saving => panic!("the write finished before we saw it"),
+    }
+
+    connections.close(&host).await;
+    let mut quitting = std::pin::pin!(connections.close_all());
+    assert!(poll!(&mut quitting).is_pending());
+    // The settings read after the lock can wait forever without keeping the app open.
+    let quit = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), quitting).await.unwrap();
+        assert!(bmc.asked().iter().any(|request| request == "IPMI 30 06 [01]"));
+        release.send(()).unwrap();
+    };
+    let (saved, ()) = tokio::join!(saving, quit);
+    assert!(saved.unwrap().error.is_none());
+}
+
+#[tokio::test]
+async fn quitting_cancels_a_change_still_waiting_for_the_client() {
+    let directory = tempfile::tempdir().unwrap();
+    let connections = connections(&directory);
+    let (bmc, host) = bmc(&connections).await;
+    let connection = connections.get(&host).unwrap();
+    let busy = connection.client.lock().await;
+    let make = async |client: &mut Client, change| client.supermicro()?.change(change).await;
+    let fru = ooblin_core::supermicro::BmcChange::Fru(Default::default());
+    let mut pending = std::pin::pin!(connections.change(&host, fru, make, async |_| Ok(())));
+    assert!(poll!(&mut pending).is_pending());
+    bmc.asked();
+    connections.close_all().await;
+    drop(busy);
+    assert!(pending.await.is_err());
+    assert!(bmc.asked().is_empty());
 }
 
 /// Only an unsaved device is asked whether it speaks Redfish, before it gets a password.

@@ -1,19 +1,16 @@
 <script lang="ts">
   import type { IpmiStatus } from "../../bindings/core";
+  import type { Connection } from "../../connection";
+  import { powerRow } from "../Power.svelte";
   import Network from "../Network.svelte";
 
-  let { data }: { data?: IpmiStatus } = $props();
+  let { data, connection }: { connection: Connection; data?: IpmiStatus } = $props();
 </script>
 
 <section>
   <h2>Server</h2>
   <dl class="card">
-    <div>
-      <dt>Power</dt>
-      <dd class="flex items-center gap-2">
-        {#if data}<span class="dot" data-power={data.power}></span>{data.power}{/if}
-      </dd>
-    </div>
+    {@render powerRow(connection.power?.state)}
     <div><dt>System ID</dt><dd class="font-mono">{data?.system_id}</dd></div>
   </dl>
 </section>

@@ -190,6 +190,12 @@ impl Client {
         self.connection.post(&format!("{system}/Actions/ComputerSystem.Reset"), &reset).await
     }
 
+    pub async fn restart_bmc(&self) -> Result<()> {
+        let manager = &self.paths().await?.manager;
+        let reset = json!({"ResetType": "GracefulRestart"});
+        self.connection.post(&format!("{manager}/Actions/Manager.Reset"), &reset).await
+    }
+
     pub async fn hardware(&self) -> Result<Hardware> {
         let paths = self.paths().await?;
 

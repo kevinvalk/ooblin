@@ -435,12 +435,51 @@ async fn changes_the_fru() -> Result<()> {
     assert_eq!((&**unlock, &**lock), ("IPMI 30 06 [00]", "IPMI 30 06 [01]"));
     assert!(!fru_writes.is_empty() && fru_writes.iter().all(|write| write.starts_with("IPMI 0a 12")), "{writes:?}");
 
+    client.change(Change::Fru(fru.clone())).await?;
     fru.chassis = Some(Default::default());
     match client.change(Change::Fru(fru)).await {
         Err(Error::Invalid(message)) => assert_eq!(message, "This FRU has no chassis area."),
         other => bail!("expected a refusal, got {other:?}"),
     }
+    assert!(!asked(&bmc).iter().any(is_write));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_fru_lock_reports_whether_the_write_succeeded() -> Result<()> {
+    let bmc = x10().await;
+    let client = Client::new(&bmc.target(PASSWORD));
+    let mut fru = client.fru().await?;
+    fru.product.as_mut().unwrap().asset_tag = "rack-3".into();
+
+    bmc.fault("IPMI 30 06 [01]", Fault::Refused(0x80));
+    let error = client.change(Change::Fru(fru.clone())).await.unwrap_err().to_string();
+    assert!(error.contains("FRU saved") && error.contains("lock") && error.contains("0x80"), "{error}");
+    assert_eq!(client.fru().await?, fru);
+
+    fru.product.as_mut().unwrap().asset_tag = "rack-4".into();
+    bmc.fault("IPMI 0a 12", Fault::Refused(0xFF));
+    bmc.fault("IPMI 30 06 [01]", Fault::Refused(0x80));
+    let error = client.change(Change::Fru(fru)).await.unwrap_err().to_string();
+    assert!(error.contains("lock") && error.contains("0x80") && error.contains("0xFF"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_unlock_reply_still_gets_a_lock_in_a_new_session() -> Result<()> {
+    let bmc = x10().await;
+    let client = Client::new(&bmc.target(PASSWORD));
+    let mut fru = client.fru().await?;
+    fru.product.as_mut().unwrap().asset_tag = "rack-3".into();
+    for _ in 0..3 {
+        bmc.fault("IPMI 30 06 [00]", Fault::Lost);
+    }
+
+    assert!(matches!(client.change(Change::Fru(fru)).await, Err(Error::Timeout)));
+    let sent = asked(&bmc);
+    assert!(sent.iter().any(|request| request == "IPMI 30 06 [01]"));
+    assert!(!sent.iter().any(|request| request.starts_with("IPMI 0a 12")));
     Ok(())
 }
 
@@ -488,7 +527,7 @@ async fn changes_the_power_over_ipmi() -> Result<()> {
         let sent: Vec<_> = asked(&bmc).into_iter().filter(|asked| asked.starts_with("IPMI 00 02")).collect();
         assert_eq!(sent, [format!("IPMI 00 02 [{control:02x}]")], "{action:?}");
         match action {
-            Off => assert_eq!(client.power().await?.state, PowerState::Off),
+            Off | SoftOff => assert_eq!(client.power().await?.state, PowerState::Off),
             On => assert_eq!(client.power().await?.state, PowerState::On),
             _ => {}
         }
@@ -509,6 +548,23 @@ async fn sends_a_chassis_control_once() -> Result<()> {
     assert!(matches!(reset, Err(Error::Timeout)), "{reset:?}");
     assert_eq!(asked(&bmc), ["IPMI 00 02 [03]"]);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_reset_goes_to_the_bmc_once_even_if_it_does_not_answer() -> Result<()> {
+    let bmc = x10().await;
+    let client = Client::new(&bmc.target(PASSWORD));
+    client.restart_bmc().await?;
+    let sent = asked(&bmc);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], "IPMI 06 02 []");
+    assert!(sent[1].starts_with("IPMI 06 3c "));
+
+    bmc.fault("IPMI 06 02", Fault::Lost);
+    assert!(matches!(client.restart_bmc().await, Err(Error::Timeout)));
+    assert_eq!(asked(&bmc), ["IPMI 06 02 []"]);
+    assert_eq!(client.power().await?.state, PowerState::On);
     Ok(())
 }
 

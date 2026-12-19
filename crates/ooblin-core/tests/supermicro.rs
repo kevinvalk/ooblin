@@ -274,6 +274,28 @@ async fn says_its_sensors_over_redfish_too() -> Result<()> {
 }
 
 #[tokio::test]
+async fn restarting_the_bmc_leaves_the_servers_power_alone() -> Result<()> {
+    let bmc = x10().await;
+    let mut client = client(&bmc, PASSWORD, None)?;
+
+    for (action, state) in [(PowerAction::SoftOff, PowerState::Off), (PowerAction::On, PowerState::On)] {
+        assert!(client.power().await?.actions.contains(&action));
+        client.set_power(action).await?;
+        assert_eq!(client.power().await?.state, state);
+        bmc.asked();
+
+        client.redfish().restart_bmc().await?;
+        assert_eq!(
+            bmc.asked(),
+            [r#"POST /redfish/v1/Managers/1/Actions/Manager.Reset {"ResetType":"GracefulRestart"}"#]
+        );
+        assert_eq!(client.power().await?.state, state);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn changes_the_power() -> Result<()> {
     let bmc = x10().await;
     let mut client = client(&bmc, PASSWORD, None)?;

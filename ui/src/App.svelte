@@ -228,7 +228,7 @@
         <Connect
           device={form.device}
           connecting={form.isConnecting}
-          error={form.error}
+          bind:error={form.error}
           onsubmit={connect}
           ontrust={trust}
         />
@@ -278,11 +278,10 @@
     <div
       id="help"
       popover
-      class="fixed inset-auto right-1.5 bottom-9 m-0 min-w-52 rounded-lg border border-line bg-canvas p-1 text-ink shadow-xl"
+      class="menu right-1.5 bottom-9"
     >
       <button
         type="button"
-        class="block h-8 w-full rounded-md px-3 text-left hover:bg-accent hover:text-white"
         popovertarget="help"
         popovertargetaction="hide"
         title="Looks for a newer release of Ooblin."
@@ -292,7 +291,6 @@
       </button>
       <button
         type="button"
-        class="block h-8 w-full rounded-md px-3 text-left hover:bg-accent hover:text-white"
         popovertarget="help"
         popovertargetaction="hide"
         title="Saves what Ooblin did and what went wrong, with the devices' addresses and names, never a password."

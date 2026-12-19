@@ -3357,6 +3357,7 @@ dependencies = [
  "clap",
  "futures-util",
  "keyring",
+ "keyring-core",
  "log",
  "mock",
  "ooblin-core",

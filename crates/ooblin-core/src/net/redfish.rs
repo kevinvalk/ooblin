@@ -7,7 +7,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{Pin, http, ok, transport};
+use super::{Pin, bytes, http, ok, transport};
 use crate::{Error, Result, Target};
 
 pub struct Connection {
@@ -56,7 +56,7 @@ impl Connection {
             Err(Error::Transport(_)) => self.send(Method::GET, path, None).await,
             response => response,
         }?;
-        let body = response.bytes().await.map_err(transport)?;
+        let body = bytes(response).await?;
 
         serde_json::from_slice(&body).map_err(|error| Error::Protocol(format!("{path}: {error}")))
     }
@@ -94,7 +94,7 @@ impl Connection {
         }
 
         let status = status.as_u16();
-        let body = response.bytes().await.unwrap_or_default();
+        let body = bytes(response).await.unwrap_or_default();
         Err(refusal(&body).map_or(Error::Http(status), |message| Error::Redfish { status, message }))
     }
 }
@@ -124,8 +124,10 @@ fn refusal(body: &[u8]) -> Option<String> {
 pub async fn probe(host: &str) -> bool {
     let Ok(http) = http(&Pin::new(None)) else { return false };
 
-    let root =
-        async { http.get(format!("https://{host}/redfish/v1/")).send().await?.error_for_status()?.bytes().await };
+    let root = async {
+        let response = http.get(format!("https://{host}/redfish/v1/")).send().await.map_err(transport)?;
+        bytes(ok(response)?).await
+    };
     let Ok(Ok(root)) = tokio::time::timeout(Duration::from_secs(3), root).await else { return false };
 
     serde_json::from_slice::<Value>(&root).is_ok_and(|root| root.get("RedfishVersion").is_some())

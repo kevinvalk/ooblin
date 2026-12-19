@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use ooblin_core::{Client, Flavor, Info, Kvm, Sol, Target};
 use serde::Serialize;
-use tauri::async_runtime::{JoinHandle, Mutex, Sender};
+use tauri::async_runtime::{JoinHandle, Mutex, RwLock, Sender};
 use ts_rs::TS;
 
 use crate::CommandError;
@@ -19,10 +19,12 @@ use crate::hosts::Hosts;
 // NOTE: The saved devices change under the lock of `state` too, one change at a time from the file as it is. That way
 // two logins at once both stick, and a device forgotten during a login stays forgotten.
 //
-// IMPORTANT: We take locks in the order screen, serial console or drive, then client, then `state`. Nothing may await
-// under `state`, nor wait on the credential store!
+// IMPORTANT: Take the slot then the client, or the host's credential lock, before joining the writes that exit waits
+// for. We take `state` last and never hold it across an await or a call to the credential store.
 pub struct Connections {
     state: std::sync::Mutex<State>,
+    // Quitting and installing an update wait for mutations, including writes on an already disconnected device.
+    pub writes: RwLock<()>,
     hosts_path: PathBuf,
     service: String,
 }
@@ -36,7 +38,9 @@ struct State {
     // The latest login per host that is not in yet, so underway or failed. A disconnect, forget or newer login cancels
     // it.
     logins: HashMap<String, u64>,
+    credentials: HashMap<String, Arc<Mutex<()>>>,
     last_id: u64,
+    is_closing: bool,
 }
 
 impl State {
@@ -130,7 +134,7 @@ pub struct Changed<T> {
 
 impl Connections {
     pub fn new(hosts_path: PathBuf, service: String) -> Self {
-        Self { state: Default::default(), hosts_path, service }
+        Self { state: Default::default(), writes: RwLock::new(()), hosts_path, service }
     }
 
     /// The saved devices as the file has them now. Only read from these, changes go through `edit`.
@@ -143,71 +147,78 @@ impl Connections {
         change(&mut self.hosts()?)
     }
 
-    /// Logs in to the device of `target` and saves it, with its password if `is_remember` and the credential store
-    /// takes it. A login cancelled before it is in leaves neither a connection, nor the device saved, nor its password.
-    pub async fn connect(
-        &self,
-        target: Target,
-        flavor: Option<Flavor>,
-        is_remember: bool,
-    ) -> Result<Connected, CommandError> {
-        let login = {
-            let mut state = self.state.lock().unwrap();
-            let login = state.next_id();
-            state.logins.insert(target.host.clone(), login);
-            login
-        };
-
-        let hosts = self.hosts()?;
-        let flavor = flavor.or(hosts.flavor(&target.host));
-        let (client, info) = Client::login(&target, hosts.pin(&target.host), flavor).await?;
-
-        let remember_error = if is_remember { hosts.remember(&target).err() } else { None };
-        let is_remembered = is_remember && remember_error.is_none();
-        let accepted = self.accept(login, &target, &info, client, is_remembered);
-
-        // We go by what the saved devices say now. A device remembered all along keeps the password, which just worked,
-        // but one forgotten meanwhile does not.
-        let is_kept =
-            || self.hosts().ok().and_then(|hosts| hosts.device(&target.host)).is_some_and(|saved| saved.is_remembered);
-        if accepted.is_err() && is_remembered && !is_kept() {
-            hosts.forget_password(&target.host).unwrap_or_default();
-        }
-
-        // We close the connection we replaced before we say we are in, as that frees the device's serial console and
-        // drive.
-        if let Some(replaced) = accepted? {
-            replaced.close(&target.host).await;
-        }
-
-        log::info!("Connected to {} ({:?} {}), connection {login}", target.host, info.flavor, info.version);
-        Ok(Connected { info, remember_error: remember_error.map(|error| error.to_string()) })
+    /// One lock per host in use. We can wait on its keychain without holding up other devices.
+    fn credentials(&self, host: &str) -> Arc<Mutex<()>> {
+        let mut state = self.state.lock().unwrap();
+        state.credentials.retain(|_, lock| Arc::strong_count(lock) > 1);
+        state.credentials.entry(host.to_owned()).or_default().clone()
     }
 
-    fn accept(
+    /// Let logins overlap on the network. Only the latest one can save the device and its password.
+    pub async fn login(
         &self,
-        login: u64,
-        target: &Target,
-        info: &Info,
-        client: Client,
-        is_remembered: bool,
-    ) -> Result<Option<Arc<Connection>>, CommandError> {
-        let mut state = self.state.lock().unwrap();
-        if state.logins.get(&target.host) != Some(&login) {
-            return Err(CommandError::failed(format!("Connecting to {} was cancelled.", target.host)));
+        host: &str,
+        flavor: Option<Flavor>,
+        credentials: impl FnOnce(&Hosts) -> Result<(Target, bool), CommandError>,
+    ) -> Result<Connected, CommandError> {
+        let lock = self.credentials(host);
+        let (login, hosts, target, is_remember) = {
+            let _guard = lock.lock().await;
+            let login = {
+                let mut state = self.state.lock().unwrap();
+                if state.is_closing {
+                    return Err(not_connected(host));
+                }
+                let login = state.next_id();
+                state.logins.insert(host.to_owned(), login);
+                login
+            };
+            let hosts = self.hosts()?;
+            let (target, is_remember) = credentials(&hosts)?;
+            (login, hosts, target, is_remember)
+        };
+
+        let flavor = flavor.or(hosts.flavor(host));
+        let (client, info) = Client::login(&target, hosts.pin(host), flavor).await?;
+        let (replaced, remember_error) = {
+            let _guard = lock.lock().await;
+            let _writing = self.writes.read().await;
+            if self.state.lock().unwrap().logins.get(host) != Some(&login) {
+                return Err(CommandError::failed(format!("Connecting to {host} was cancelled.")));
+            }
+
+            // Keep the host locked through both saves. Another host may have changed the file during login.
+            let remember_error = if is_remember { hosts.remember(&target).err() } else { None };
+            let remembered = is_remember && remember_error.is_none();
+            let saved = self.edit(|hosts| hosts.connected(&target, &info, remembered));
+            if saved.is_err() && remembered && !hosts.device(host).is_some_and(|device| device.is_remembered) {
+                hosts.forget_password(host)?;
+            }
+            saved?;
+
+            let (client, kvm, sol, image) = (Mutex::new(client), Slot::default(), Slot::default(), Slot::default());
+            let connection = Connection { id: login, client, kvm, sol, image };
+            let mut state = self.state.lock().unwrap();
+            state.logins.remove(host);
+            let replaced = state.connections.insert(host.to_owned(), Arc::new(connection));
+            (replaced, remember_error.map(|error| error.to_string()))
+        };
+
+        if let Some(replaced) = replaced {
+            replaced.close(host).await;
         }
 
-        state.logins.remove(&target.host);
-        self.hosts()?.connected(target, info, is_remembered)?;
-
-        let (client, kvm, sol, image) = (Mutex::new(client), Slot::default(), Slot::default(), Slot::default());
-        let connection = Connection { id: login, client, kvm, sol, image };
-        Ok(state.connections.insert(target.host.clone(), Arc::new(connection)))
+        log::info!("Connected to {host} ({:?} {}), connection {login}", info.flavor, info.version);
+        Ok(Connected { info, remember_error })
     }
 
     /// Also cancels a login to `host` that is underway.
     pub async fn close(&self, host: &str) {
-        let connection = self.state.lock().unwrap().remove(host);
+        let connection = {
+            let lock = self.credentials(host);
+            let _guard = lock.lock().await;
+            self.state.lock().unwrap().remove(host)
+        };
         if let Some(connection) = connection {
             connection.close(host).await;
         }
@@ -216,7 +227,13 @@ impl Connections {
     /// We close every connection at once, so quitting waits for the slowest device instead of all of them in turn. The
     /// logins underway are cancelled too.
     pub async fn close_all(&self) {
-        let State { connections, .. } = std::mem::take(&mut *self.state.lock().unwrap());
+        let connections = {
+            let _exclusive = self.writes.write().await;
+            let mut state = self.state.lock().unwrap();
+            state.is_closing = true;
+            state.logins.clear();
+            std::mem::take(&mut state.connections)
+        };
         let closing = join_all(connections.iter().map(|(host, connection)| connection.close(host)));
 
         // We do not wait for long, because a session opening on a device that stopped answering holds its slot for as
@@ -226,20 +243,27 @@ impl Connections {
 
     /// Also lets go of the connection of `host` and cancels a login to it that is underway, see `Hosts::forget`.
     pub async fn forget(&self, host: &str) -> Result<(), CommandError> {
-        let (connection, is_remembered) = {
-            let mut state = self.state.lock().unwrap();
-            (state.remove(host), self.hosts().and_then(|mut hosts| hosts.forget(host)))
+        let (connection, forgotten) = {
+            let lock = self.credentials(host);
+            let _guard = lock.lock().await;
+            let _writing = self.writes.read().await;
+            let connection = self.state.lock().unwrap().remove(host);
+            (connection, self.forget_saved(host))
         };
 
         if let Some(connection) = connection {
             connection.close(host).await;
         }
-
-        if is_remembered? {
-            self.hosts()?.forget_password(host)?;
-        }
+        forgotten?;
 
         log::info!("Forgot {host}");
+        Ok(())
+    }
+
+    fn forget_saved(&self, host: &str) -> Result<(), CommandError> {
+        if self.edit(|hosts| hosts.forget(host))? {
+            self.hosts()?.forget_password(host)?;
+        }
         Ok(())
     }
 
@@ -300,10 +324,15 @@ impl Connections {
         log::info!("Changing {host}'s settings: {change:?}");
         let mut client = connection.client.lock().await;
 
-        let error = make(&mut client, change).await.err().map(CommandError::from);
-        if let Some(error) = &error {
-            log::warn!("Changing {host}'s settings failed: {error}");
-        }
+        let error = {
+            let _writing = self.writes.read().await;
+            if self.get(host)?.id != connection.id {
+                return Err(not_connected(host));
+            }
+            let changed = make(&mut client, change).await;
+            let changed = changed.inspect_err(|error| log::warn!("Changing {host}'s settings failed: {error}"));
+            changed.err().map(CommandError::from)
+        };
 
         let settings = read(&mut client).await.map_err(CommandError::from);
         if let Err(error) = &settings {

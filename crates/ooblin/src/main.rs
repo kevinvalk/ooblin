@@ -85,17 +85,18 @@ async fn connect(
     is_remember: bool,
     flavor: Option<Flavor>,
 ) -> Result<Connected, CommandError> {
-    let hosts = connections.hosts()?;
-    let is_remembered = hosts.device(&host).is_some_and(|device| device.is_remembered);
-    let is_remember = password.is_some() && (is_remember || is_remembered);
-
-    let target = match (password, launch.login(&host)) {
-        (Some(password), _) => Target::new(host, user, password),
-        (None, Some(target)) => target,
-        (None, None) => hosts.target(&host)?,
-    };
-
-    connections.connect(target, flavor, is_remember).await
+    connections
+        .login(&host, flavor, |hosts| {
+            Ok(match (password, launch.login(&host)) {
+                (Some(password), _) => {
+                    let remembered = hosts.device(&host).is_some_and(|device| device.is_remembered);
+                    (Target::new(&host, user, password), is_remember || remembered)
+                }
+                (None, Some(target)) => (target, false),
+                (None, None) => (hosts.target(&host)?, false),
+            })
+        })
+        .await
 }
 
 #[tauri::command]
@@ -161,6 +162,12 @@ async fn set_power(connections: State<'_, Connections>, host: &str, action: Powe
 
     log::info!("{action:?} on {host}");
     Ok(connection.client.lock().await.set_power(action).await?)
+}
+
+#[tauri::command]
+async fn restart_bmc(connections: State<'_, Connections>, host: &str) -> Result<(), CommandError> {
+    log::info!("Restart BMC on {host}");
+    Ok(connections.get(host)?.client.lock().await.restart_bmc().await?)
 }
 
 // What the UI reads from a device is a command per `Client` read, named after it. A read that only one flavor makes
@@ -508,7 +515,13 @@ async fn update(app: AppHandle, available: State<'_, Available>) -> Result<(), C
     let update = update.ok_or_else(|| CommandError::failed("There's no update to install."))?;
 
     log::info!("Updating to {}", update.version);
-    update.download_and_install(|_, _| {}, || {}).await.map_err(CommandError::failed)?;
+    let bytes = update.download(|_, _| {}, || {}).await.map_err(CommandError::failed)?;
+    // On Windows the installer exits the process directly, without RunEvent::Exit.
+    {
+        let connections = app.state::<Connections>();
+        let _exclusive = connections.writes.write().await;
+        update.install(bytes).map_err(CommandError::failed)?;
+    }
     app.restart()
 }
 
@@ -702,6 +715,7 @@ fn main() {
             stop_discovery,
             power,
             set_power,
+            restart_bmc,
             status,
             hardware,
             settings,

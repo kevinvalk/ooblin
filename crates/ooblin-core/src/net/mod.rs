@@ -73,14 +73,7 @@ impl Connection {
         }
 
         let status = response.status();
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            body.extend_from_slice(&chunk);
-            if body.len() > REPLY_MAX_BYTES {
-                return Err(Error::Protocol(format!("a reply of more than {REPLY_MAX_BYTES} bytes")));
-            }
-        }
-        let body = String::from_utf8_lossy(&body).into_owned();
+        let body = text(response).await?;
 
         match status {
             StatusCode::UNAUTHORIZED => Err(Error::Unauthorized),
@@ -112,14 +105,30 @@ impl Connection {
 // A device answers in a second or two, so one that takes this long has most likely hung.
 const HUNG: Duration = Duration::from_secs(20);
 
-// The most a reply may be, far above any AMT sends (the largest pages of the MS-02 are some 50 KB). That way a device
-// that keeps sending cannot fill our memory.
-const REPLY_MAX_BYTES: usize = 8 << 20;
+/// We bound the reply as we read it, because a device can keep sending without ever saying how much.
+async fn bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    const REPLY_MAX_BYTES: usize = 8 << 20;
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if body.len() + chunk.len() > REPLY_MAX_BYTES {
+            return Err(Error::Protocol(format!("a reply of more than {REPLY_MAX_BYTES} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn text(response: reqwest::Response) -> Result<String> {
+    let body = bytes(response).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
 
 /// HTTPS to a device that only takes the pinned certificate.
 fn http(pin: &Arc<Pin>) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_preconfigured_tls(pin.tls())
+        .https_only(true) // A redirect must use TLS too.
         .pool_max_idle_per_host(1)
         // A burst of reads shares a connection, but we do not reuse one the device may have given up on meanwhile.
         .pool_idle_timeout(Duration::from_secs(5))

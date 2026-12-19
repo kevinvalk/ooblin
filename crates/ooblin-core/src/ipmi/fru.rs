@@ -80,12 +80,14 @@ fn fru(image: &[u8]) -> Result<Fru> {
     })
 }
 
-/// Changes the FRU to `fru`. We only write the areas whose fields differ from what it holds now, each re-encoded in
-/// place and grown into its room where it must be, and we read every one back to compare.
-pub(super) async fn write(session: &Session, id: u8, fru: &Fru) -> Result<()> {
-    let image = image(session, id).await?;
+/// Read and validate every area before unlocking the FRU.
+pub(super) async fn prepare(session: &Session, id: u8, fru: &Fru) -> Result<Vec<Write>> {
+    changes(&image(session, id).await?, fru)
+}
 
-    for Write { name, offset, previous, bytes } in changes(&image, fru)? {
+/// Write just the changed bytes of each area and read it back to compare.
+pub(super) async fn write(session: &Session, id: u8, changes: Vec<Write>) -> Result<()> {
+    for Write { name, offset, previous, bytes } in changes {
         let differs = |(old, new): (&u8, &u8)| old != new;
         let Some(first) = previous.iter().zip(&bytes).position(differs) else { continue };
         let last = previous.iter().zip(&bytes).rposition(differs).unwrap_or(first);
@@ -108,7 +110,7 @@ pub(super) async fn write(session: &Session, id: u8, fru: &Fru) -> Result<()> {
     Ok(())
 }
 
-struct Write {
+pub(super) struct Write {
     name: &'static str,
     offset: usize,
     previous: Vec<u8>,
